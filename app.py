@@ -14,11 +14,24 @@ from langchain_community.document_loaders import PyPDFLoader
 
 
 import os
+import hashlib
+import uuid
 from dotenv import load_dotenv
 load_dotenv()
 
-os.environ['HF_TOKEN'] = os.getenv('HF_TOKEN')
-embeddings = HuggingFaceEmbeddings(model="all-MiniLM-L6-v2")
+# Only set HF_TOKEN if it exists, so the app still starts without a .env file
+hf_token = os.getenv('HF_TOKEN')
+if hf_token:
+    os.environ['HF_TOKEN'] = hf_token
+
+
+# Load the embedding model once instead of on every Streamlit rerun
+@st.cache_resource
+def load_embeddings():
+    return HuggingFaceEmbeddings(model="all-MiniLM-L6-v2")
+
+
+embeddings = load_embeddings()
 
 ## Setup streamlit app
 st.title('Conversational RAG with PDF upload and Chat History')
@@ -34,7 +47,7 @@ if api_key:
     # Chat interface
     session_id = st.text_input("Session ID", value="default_session")
 
-    # stefully manage chat history
+    # Statefully manage chat history
 
     if 'store' not in st.session_state:
         st.session_state.store={}
@@ -43,29 +56,44 @@ if api_key:
 
     # Process uploaded file
     if uploaded_files:
-        documents = []
-        for uploaded_file in uploaded_files:
-            tempPdf=f"./temp.pdf"
-            with open(tempPdf,"wb") as file:
-                file.write(uploaded_file.getvalue())
-                file_name=uploaded_file.name
+        # Fingerprint of the uploaded files, so we only re-embed when they change
+        files_key = hashlib.sha256(
+            b"".join(f.name.encode() + f.getvalue() for f in uploaded_files)
+        ).hexdigest()
 
-            loader=PyPDFLoader(tempPdf)
-            docs=loader.load()
-            documents.extend(docs)
+        if st.session_state.get("files_key") != files_key:
+            documents = []
+            for uploaded_file in uploaded_files:
+                tempPdf = "./temp.pdf"
+                with open(tempPdf, "wb") as file:
+                    file.write(uploaded_file.getvalue())
 
-        # Split and create embeddings for documents
-        text_splitter = RecursiveCharacterTextSplitter(chunk_size=5000, chunk_overlap=200)
-        splits = text_splitter.split_documents(documents)
-        vectorstore = Chroma.from_documents(documents=splits, embedding=embeddings)
-        retriever = vectorstore.as_retriever()
+                loader = PyPDFLoader(tempPdf)
+                docs = loader.load()
+                documents.extend(docs)
+
+            # Split and create embeddings for documents
+            text_splitter = RecursiveCharacterTextSplitter(chunk_size=5000, chunk_overlap=200)
+            splits = text_splitter.split_documents(documents)
+
+            # Drop the previous collection, then build a fresh one so chunks never pile up
+            if "vectorstore" in st.session_state:
+                st.session_state.vectorstore.delete_collection()
+            st.session_state.vectorstore = Chroma.from_documents(
+                documents=splits,
+                embedding=embeddings,
+                collection_name=f"pdf_{uuid.uuid4().hex}",
+            )
+            st.session_state.files_key = files_key
+
+        retriever = st.session_state.vectorstore.as_retriever()
 
         contextualize_q_system_prompt = (
-            "Given a chat history and the latest user question"
-            "which might refrece context in the chat history,"
-            "formulate a standalone question which can be understood"
-            "without the chat history. Do NOT answer the question,"
-            "just reformulate it if needed and otherwise return it as it is"
+            "Given a chat history and the latest user question "
+            "which might reference context in the chat history, "
+            "formulate a standalone question which can be understood "
+            "without the chat history. Do NOT answer the question, "
+            "just reformulate it if needed and otherwise return it as is."
         )
 
         contextualize_q_prompt = ChatPromptTemplate.from_messages(
@@ -80,10 +108,10 @@ if api_key:
 
         ## Answer Question prompt
         system_prompt = (
-            "You are an assisstan for question answering tasks"
-            "Use the following pieces of retrieved context to answer"
-            "the question. If you don't know the answer, say that you"
-            "dont't know. Use three sentences maximus and keep the answer concise"
+            "You are an assistant for question answering tasks. "
+            "Use the following pieces of retrieved context to answer "
+            "the question. If you don't know the answer, say that you "
+            "don't know. Use three sentences maximum and keep the answer concise."
             "\n\n"
             "{context}"
         )
@@ -99,10 +127,10 @@ if api_key:
         question_answer_chain = create_stuff_documents_chain(llm, qa_prompt)
         rag_chain = create_retrieval_chain(history_aware_retriever, question_answer_chain)
 
-        def get_session_history(session:str)->BaseChatMessageHistory:
-            if session_id not in st.session_state.store:
-                st.session_state.store[session_id]=ChatMessageHistory()
-            return st.session_state.store[session_id]
+        def get_session_history(session: str) -> BaseChatMessageHistory:
+            if session not in st.session_state.store:
+                st.session_state.store[session] = ChatMessageHistory()
+            return st.session_state.store[session]
 
         conversational_rag_chain = RunnableWithMessageHistory(
             rag_chain, get_session_history,
@@ -118,9 +146,8 @@ if api_key:
                 {'input' : user_input},
                 config={
                     "configurable" : {"session_id":session_id}
-                }, # constructs a key "abc123" in 'store'.
+                },  # creates an entry for session_id in 'store'
             )
-            st.write(st.session_state.store)
             st.write(f"Assistant: {response['answer']}")
             st.write("Chat History:", session_history.messages)
 
